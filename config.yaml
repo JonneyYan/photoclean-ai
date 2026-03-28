@@ -1,0 +1,53 @@
+# photoclean-ai 配置文件
+
+photos_library: ""  # 留空则自动检测默认图库
+
+# 模糊检测（Laplacian 方差，值越低越模糊）
+blur:
+  enabled: true
+  threshold: 80  # 低于此值判定为模糊（建议范围 60-120）
+
+# 重复/相似照片检测（感知哈希汉明距离）
+duplicate:
+  enabled: true
+  hash_size: 8
+  max_distance: 6  # 0=完全相同，越大越宽松（建议 4-8）
+
+# 曝光异常检测（亮度均值）
+exposure:
+  enabled: true
+  dark_threshold: 30    # 低于此值判定为过暗（0-255）
+  bright_threshold: 230 # 高于此值判定为过曝（0-255）
+
+# 截图检测（无相机 EXIF 信息）
+screenshot:
+  enabled: true
+
+# 视频检测
+video:
+  enabled: true
+  min_duration: 3.0  # 短于此秒数判定为误触录制
+
+# AI 内容分析（Ollama）
+ai:
+  enabled: true
+  model: "llava:7b"
+  ollama_url: "http://localhost:11434"
+  # 只对算法无法确定的"边界"照片启用 AI
+  # AI 评分低于此值加入待删除（0.0-1.0）
+  score_threshold: 0.3
+  prompt: |
+    Please analyze this photo/video frame and rate its value on a scale of 0.0 to 1.0.
+    0.0 = completely worthless (accidental shot, pocket, dark, blurry ground, blank wall)
+    1.0 = high value (clear subject, good composition, meaningful content)
+
+    Respond with ONLY a number between 0.0 and 1.0. Nothing else.
+
+# Photos.app 相册名称
+album_name: "待删除 - PhotoClean AI"
+
+# 输出报告路径
+report_path: "./report.html"
+
+# 日志级别: DEBUG / INFO / WARNING
+log_level: "INFO"
