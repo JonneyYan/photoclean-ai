@@ -1,4 +1,4 @@
-"""视频过滤：短视频检测 + 关键帧提取（供 AI 分析）"""
+"""Video filters: short-clip detection and keyframe extraction for AI analysis."""
 
 import logging
 import os
@@ -8,14 +8,14 @@ logger = logging.getLogger(__name__)
 
 
 def is_short_video(duration: float, min_duration: float = 3.0) -> bool:
-    """时长过短（误触录制）"""
+    """Return True if the clip is shorter than min_duration (accidental recording)."""
     return 0 < duration < min_duration
 
 
 def extract_keyframes(video_path: str, num_frames: int = 4) -> list[str]:
     """
-    从视频中均匀提取关键帧，保存为临时 JPEG 文件
-    返回临时文件路径列表（调用方负责删除）
+    Uniformly sample num_frames from the video and save them as temporary JPEG files.
+    Returns a list of temp file paths. The caller is responsible for cleanup.
     """
     try:
         import cv2
@@ -41,12 +41,12 @@ def extract_keyframes(video_path: str, num_frames: int = 4) -> list[str]:
         cap.release()
         return tmp_files
     except Exception as e:
-        logger.debug(f"关键帧提取失败 {video_path}: {e}")
+        logger.debug(f"Keyframe extraction failed {video_path}: {e}")
         return []
 
 
 def get_video_duration(video_path: str) -> float:
-    """获取视频时长（秒），失败返回 0"""
+    """Return video duration in seconds, or 0 on failure."""
     try:
         import cv2
         cap = cv2.VideoCapture(video_path)

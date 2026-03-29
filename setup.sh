@@ -2,48 +2,48 @@
 set -e
 
 echo "╔══════════════════════════════════════╗"
-echo "║     photoclean-ai 环境配置           ║"
+echo "║     photoclean-ai  setup             ║"
 echo "╚══════════════════════════════════════╝"
 
-# ── Python 依赖 ──────────────────────────────────────────────
+# ── Python dependencies ───────────────────────────────────────
 echo ""
-echo "📦 安装 Python 依赖..."
+echo "📦 Installing Python dependencies..."
 pip3 install -r requirements.txt
 
-# ── Ollama ───────────────────────────────────────────────────
+# ── Ollama ────────────────────────────────────────────────────
 echo ""
-echo "🤖 检查 Ollama..."
+echo "🤖 Checking Ollama..."
 if ! command -v ollama &> /dev/null; then
-    echo "  未检测到 Ollama，正在通过 Homebrew 安装..."
+    echo "  Ollama not found. Installing via Homebrew..."
     if ! command -v brew &> /dev/null; then
-        echo "  ❌ 需要先安装 Homebrew: https://brew.sh"
+        echo "  ❌ Homebrew is required: https://brew.sh"
         exit 1
     fi
     brew install ollama
 else
-    echo "  ✅ Ollama 已安装: $(ollama --version 2>/dev/null || echo '已安装')"
+    echo "  ✅ Ollama installed: $(ollama --version 2>/dev/null || echo 'found')"
 fi
 
-# 启动 Ollama 服务（后台）
-echo "  启动 Ollama 服务..."
+# Start Ollama in the background
+echo "  Starting Ollama service..."
 ollama serve &> /tmp/ollama.log &
 sleep 2
 
-# 拉取模型
-echo "  拉取模型 llava:7b（约 4.5GB，请耐心等待...）"
+# Pull the vision model
+echo "  Pulling llava:7b (~4.5 GB, this may take a while)..."
 if ollama list 2>/dev/null | grep -q "llava"; then
-    echo "  ✅ llava 模型已存在，跳过下载"
+    echo "  ✅ llava model already present, skipping download"
 else
     ollama pull llava:7b
 fi
 
-# ── Photos 访问权限提示 ───────────────────────────────────────
+# ── Photos access ─────────────────────────────────────────────
 echo ""
-echo "📷 Photos 访问权限"
-echo "  首次运行时，macOS 会弹出授权对话框"
-echo "  请在「系统设置 → 隐私与安全性 → Photos」中允许终端访问"
+echo "📷 Photos library access"
+echo "  On first run macOS will prompt for permission."
+echo "  Allow access in: System Settings → Privacy & Security → Photos"
 echo ""
-echo "✅ 环境配置完成！运行以下命令开始清理："
+echo "✅ Setup complete! Start the cleaner with:"
 echo ""
 echo "   bash run.sh"
 echo ""

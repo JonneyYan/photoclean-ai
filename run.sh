@@ -4,13 +4,24 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-# 确保 Ollama 在运行
+# Ensure the virtual environment exists
+if [ ! -f ".venv/bin/python" ]; then
+    echo "❌ Virtual environment not found. Run: bash setup.sh"
+    exit 1
+fi
+
+PYTHON=".venv/bin/python"
+
+# Raise the file descriptor limit (needed when scanning large Photos libraries)
+ulimit -n 4096 2>/dev/null || true
+
+# Start Ollama if it is not already running
 if ! curl -s http://localhost:11434/api/tags &>/dev/null; then
-    echo "🚀 启动 Ollama 服务..."
+    echo "🚀 Starting Ollama..."
     ollama serve &>/tmp/ollama.log &
     sleep 3
 fi
 
-# 运行主程序
+# Run the main program
 cd src
-python3 main.py --config ../config.yaml "$@"
+"$SCRIPT_DIR/$PYTHON" main.py --config ../config.yaml "$@"

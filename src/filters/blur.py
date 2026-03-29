@@ -1,30 +1,38 @@
-"""模糊检测：使用 Laplacian 方差判断照片清晰度"""
+"""Blur detection using Laplacian variance. Supports HEIC/JPEG/PNG via pillow-heif."""
 
 import logging
-import cv2
 import numpy as np
+
+try:
+    import pillow_heif
+    pillow_heif.register_heif_opener()
+except ImportError:
+    pass
 
 logger = logging.getLogger(__name__)
 
 
 def detect_blur(path: str, threshold: float = 80.0) -> tuple[bool, float]:
     """
-    返回 (is_blurry, variance)
-    variance 越低越模糊
+    Return (is_blurry, variance).
+    Lower variance means blurrier. Uses PIL so HEIC is supported.
+    Returns (False, -1.0) on read error.
     """
     try:
-        img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
-        if img is None:
-            return False, -1.0
+        from PIL import Image
+        from scipy.ndimage import convolve
 
-        # 缩放到合理尺寸加速处理
-        h, w = img.shape
-        if max(h, w) > 1500:
-            scale = 1500 / max(h, w)
-            img = cv2.resize(img, (int(w * scale), int(h * scale)))
+        with Image.open(path) as img:
+            gray = img.convert("L")
+            if max(gray.size) > 1500:
+                scale = 1500 / max(gray.size)
+                gray = gray.resize((int(gray.width * scale), int(gray.height * scale)))
+            arr = np.array(gray, dtype=np.float32)
 
-        variance = cv2.Laplacian(img, cv2.CV_64F).var()
+        laplacian = np.array([[0, 1, 0], [1, -4, 1], [0, 1, 0]], dtype=np.float32)
+        lap = convolve(arr, laplacian)
+        variance = float(lap.var())
         return variance < threshold, round(variance, 2)
     except Exception as e:
-        logger.debug(f"模糊检测失败 {path}: {e}")
+        logger.debug(f"Blur detection failed {path}: {e}")
         return False, -1.0

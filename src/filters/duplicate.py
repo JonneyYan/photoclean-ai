@@ -1,6 +1,6 @@
 """
-重复/相似照片检测
-使用分桶策略（哈希前缀索引）将复杂度从 O(n²) 降至接近 O(n)
+Duplicate/similar photo detection.
+Uses a bucket strategy (hash-prefix index) to reduce complexity from O(n²) to near O(n).
 """
 
 import logging
@@ -10,46 +10,67 @@ from collections import defaultdict
 logger = logging.getLogger(__name__)
 
 
-def build_hash_index(items: list, hash_size: int = 8) -> dict:
-    """计算所有照片的感知哈希，返回 {uuid: hash}"""
+def build_hash_index(items: list, hash_size: int = 8,
+                     cached_hashes: dict = None) -> tuple[dict, dict]:
+    """
+    Compute perceptual hashes for all photos.
+    Returns (full_hash_table, newly_computed_hashes).
+    cached_hashes: {uuid: phash_str} — already cached entries are skipped.
+    """
     try:
         import imagehash
         from PIL import Image
     except ImportError:
-        logger.warning("imagehash 未安装，跳过重复检测。运行: pip install imagehash")
-        return {}
+        logger.warning("imagehash not installed, skipping duplicate detection. Run: pip install imagehash")
+        return {}, {}
 
+    cached_hashes = cached_hashes or {}
     hashes = {}
+    new_hashes = {}  # Newly computed this run — must be written back to cache
+
+    # Load cached hashes first
     for item in items:
-        if item.is_video:
+        if item.is_video or item.uuid not in cached_hashes:
+            continue
+        try:
+            hashes[item.uuid] = imagehash.hex_to_hash(cached_hashes[item.uuid])
+        except Exception:
+            pass
+
+    # Compute hashes only for photos without a cached entry
+    for item in items:
+        if item.is_video or item.uuid in hashes:
             continue
         try:
             with Image.open(item.path) as img:
                 img.thumbnail((512, 512))
-                hashes[item.uuid] = imagehash.phash(img, hash_size=hash_size)
+                h = imagehash.phash(img, hash_size=hash_size)
+                hashes[item.uuid] = h
+                new_hashes[item.uuid] = str(h)
         except Exception as e:
-            logger.debug(f"哈希计算失败 {item.path}: {e}")
-    return hashes
+            logger.debug(f"Hash computation failed {item.path}: {e}")
+
+    return hashes, new_hashes
 
 
-def find_duplicates(items: list, hash_size: int = 8, max_distance: int = 6) -> dict[str, str]:
+def find_duplicates(items: list, hash_size: int = 8, max_distance: int = 6,
+                    cached_hashes: dict = None) -> tuple[dict, dict]:
     """
-    使用分桶策略查找重复/相似照片。
+    Find duplicate/similar photos using a bucket strategy.
 
-    原理：将每个哈希按前 N 位分桶，只在同桶内比较。
-    对于 hamming distance <= max_distance 的相似图片，
-    至少有一个分桶会将它们分到同一组。
-    复杂度：O(n * bucket_comparisons)，远优于 O(n²)。
+    Each hash is placed into multiple buckets by prefix.
+    Only items in the same bucket are compared, so at least one bucket will
+    co-locate any pair with hamming distance <= max_distance.
+    Complexity: O(n * bucket_comparisons) vs O(n²) for brute force.
 
-    返回 {重复uuid: 原图uuid}
+    Returns ({duplicate_uuid: original_uuid}, new_hashes).
     """
-    hashes = build_hash_index(items, hash_size)
+    hashes, new_hashes = build_hash_index(items, hash_size, cached_hashes)
     if not hashes:
-        return {}
+        return {}, {}
 
     path_map = {item.uuid: item.path for item in items}
 
-    # 分桶：用哈希值的每个字节作为桶键（多个桶保证召回率）
     num_buckets = 4
     bits_per_hash = hash_size * hash_size
     bucket_size = bits_per_hash // num_buckets
@@ -58,13 +79,11 @@ def find_duplicates(items: list, hash_size: int = 8, max_distance: int = 6) -> d
     hash_list = list(hashes.items())
 
     for uuid, h in hash_list:
-        h_int = int(str(h), 16) if isinstance(h, object) else int(h)
         for b in range(num_buckets):
             shift = b * bucket_size
             bucket_key = (int(str(h), 16) >> shift) & ((1 << bucket_size) - 1)
             buckets[b][bucket_key].append(uuid)
 
-    # 在每个桶内比较
     duplicate_pairs = set()
     processed_pairs = set()
 
@@ -84,8 +103,7 @@ def find_duplicates(items: list, hash_size: int = 8, max_distance: int = 6) -> d
                     if dist <= max_distance:
                         duplicate_pairs.add(pair)
 
-    # 将重复对合并为组，保留最大文件（原图）
-    # 使用 Union-Find 合并同一组的重复项
+    # Merge duplicate pairs into groups via Union-Find, keep the largest file per group
     parent = {}
 
     def find(x):
@@ -103,12 +121,10 @@ def find_duplicates(items: list, hash_size: int = 8, max_distance: int = 6) -> d
     for uid_a, uid_b in duplicate_pairs:
         union(uid_a, uid_b)
 
-    # 按组分类
     groups = defaultdict(list)
     for uid in hashes:
         groups[find(uid)].append(uid)
 
-    # 每组保留最大文件，其余标记为重复
     duplicates = {}
     for group_uuids in groups.values():
         if len(group_uuids) < 2:
@@ -121,12 +137,17 @@ def find_duplicates(items: list, hash_size: int = 8, max_distance: int = 6) -> d
             if uid != best:
                 duplicates[uid] = best
 
-    logger.info(f"发现 {len(duplicates)} 张重复/相似照片（比较了 {len(processed_pairs)} 对）")
-    return duplicates
+    cached_count = len(hashes) - len(new_hashes)
+    logger.info(
+        f"Found {len(duplicates)} duplicate/similar photos "
+        f"({len(processed_pairs)} pairs compared, "
+        f"{cached_count} from cache, {len(new_hashes)} newly computed)"
+    )
+    return duplicates, new_hashes
 
 
 def find_duplicate_videos(items: list) -> dict[str, str]:
-    """通过文件大小 + 时长匹配重复视频"""
+    """Detect duplicate videos by matching file size + duration."""
     key_map = defaultdict(list)
     for item in items:
         if not item.is_video:
@@ -144,5 +165,5 @@ def find_duplicate_videos(items: list) -> dict[str, str]:
             for item in group[1:]:
                 duplicates[item.uuid] = group[0].uuid
 
-    logger.info(f"发现 {len(duplicates)} 个重复视频")
+    logger.info(f"Found {len(duplicates)} duplicate videos")
     return duplicates

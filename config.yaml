@@ -1,53 +1,61 @@
-# photoclean-ai 配置文件
+# photoclean-ai configuration
 
-photos_library: ""  # 留空则自动检测默认图库
+photos_library: ""  # Leave empty to auto-detect the default Photos library
 
-# 模糊检测（Laplacian 方差，值越低越模糊）
+# Blur detection (Laplacian variance — lower value means blurrier)
 blur:
   enabled: true
-  threshold: 80  # 低于此值判定为模糊（建议范围 60-120）
+  threshold: 50  # Flag if variance is below this value (50 = only clearly blurry photos)
 
-# 重复/相似照片检测（感知哈希汉明距离）
+# Duplicate/similar photo detection (perceptual hash Hamming distance)
 duplicate:
   enabled: true
   hash_size: 8
-  max_distance: 6  # 0=完全相同，越大越宽松（建议 4-8）
+  max_distance: 6  # 0 = identical, higher = more tolerant (recommended: 4–8)
 
-# 曝光异常检测（亮度均值）
+# Exposure anomaly detection (mean brightness)
 exposure:
   enabled: true
-  dark_threshold: 30    # 低于此值判定为过暗（0-255）
-  bright_threshold: 230 # 高于此值判定为过曝（0-255）
+  dark_threshold: 20    # Flag if mean brightness is below this (very dark)
+  bright_threshold: 245 # Flag if mean brightness is above this (overexposed)
 
-# 截图检测（无相机 EXIF 信息）
+# Screenshot detection
 screenshot:
   enabled: true
 
-# 视频检测
+# Video detection
 video:
   enabled: true
-  min_duration: 3.0  # 短于此秒数判定为误触录制
+  min_duration: 3.0  # Flag clips shorter than this (seconds) as accidental recordings
 
-# AI 内容分析（Ollama）
+# AI content analysis (Ollama)
 ai:
   enabled: true
   model: "llava:7b"
   ollama_url: "http://localhost:11434"
-  # 只对算法无法确定的"边界"照片启用 AI
-  # AI 评分低于此值加入待删除（0.0-1.0）
-  score_threshold: 0.3
+  workers: 3  # Concurrency (reserved for future use; currently sequential)
+  # Items that pass algorithm filters are sent here for a final quality check.
+  # Items scored below this threshold are flagged as low-value.
+  score_threshold: 0.5
   prompt: |
-    Please analyze this photo/video frame and rate its value on a scale of 0.0 to 1.0.
-    0.0 = completely worthless (accidental shot, pocket, dark, blurry ground, blank wall)
-    1.0 = high value (clear subject, good composition, meaningful content)
+    Look at this photo carefully. Answer 4 questions with 0 (no), 1 (yes), or 5 (maybe).
 
-    Respond with ONLY a number between 0.0 and 1.0. Nothing else.
+    PEOPLE: Are there people, faces, or pets visible?
+    SUBJECT: Is there a clear main subject in focus?
+    INTENT: Does this look intentionally taken (not accidental/pocket)?
+    CONTENT: Is the content memorable or useful (event, travel, milestone)?
 
-# Photos.app 相册名称
-album_name: "待删除 - PhotoClean AI"
+    Reply in exactly this format, nothing else:
+    PEOPLE: [0/1/5]
+    SUBJECT: [0/1/5]
+    INTENT: [0/1/5]
+    CONTENT: [0/1/5]
 
-# 输出报告路径
+# Photos.app album base name (category suffixes are appended automatically)
+album_name: "To Delete - PhotoClean AI"
+
+# HTML report output path
 report_path: "./report.html"
 
-# 日志级别: DEBUG / INFO / WARNING
+# Log level: DEBUG / INFO / WARNING
 log_level: "INFO"

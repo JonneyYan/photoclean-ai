@@ -1,13 +1,13 @@
 """
-增量扫描缓存：用 SQLite 存储每张照片的扫描结果
-第二次运行只处理新增/修改的文件，大幅缩短运行时间
+Incremental scan cache backed by SQLite.
+On subsequent runs only new or modified files are re-processed.
 """
 
-import hashlib
 import logging
 import os
 import sqlite3
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -40,6 +40,7 @@ class ScanCache:
                     exposure    TEXT,
                     phash       TEXT,
                     ai_score    REAL,
+                    ai_reason   TEXT,
                     is_low_value INTEGER DEFAULT 0,
                     reasons     TEXT,
                     scanned_at  REAL NOT NULL
@@ -48,30 +49,51 @@ class ScanCache:
                 CREATE INDEX IF NOT EXISTS idx_path ON scan_results(file_path);
                 CREATE INDEX IF NOT EXISTS idx_phash ON scan_results(phash);
             """)
-            # 版本检查
+
             cur = conn.execute("SELECT value FROM meta WHERE key='version'")
             row = cur.fetchone()
             if row is None:
                 conn.execute("INSERT INTO meta VALUES ('version', ?)", (str(CACHE_VERSION),))
             elif int(row[0]) != CACHE_VERSION:
-                # 版本不匹配，清空重建
                 conn.execute("DELETE FROM scan_results")
                 conn.execute("UPDATE meta SET value=? WHERE key='version'", (str(CACHE_VERSION),))
-                logger.info("缓存版本升级，已清空旧缓存")
+                logger.info("Cache version upgraded, old data cleared")
 
+            # Schema migration: add ai_reason column if missing (older databases)
+            try:
+                conn.execute("ALTER TABLE scan_results ADD COLUMN ai_reason TEXT")
+                logger.info("Migration: added ai_reason column")
+            except Exception:
+                pass  # Column already exists
+
+    @contextmanager
     def _conn(self):
-        return sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def _file_signature(self, path: str) -> tuple[float, int]:
-        """返回 (mtime, size)，用于判断文件是否变化"""
+        """Return (mtime, size) used to detect file changes."""
         try:
             stat = os.stat(path)
             return stat.st_mtime, stat.st_size
         except Exception:
             return 0.0, 0
 
+    def load_signatures(self) -> dict:
+        """Load all cached {uuid: (mtime, size)} in one query (replaces per-file is_cached calls)."""
+        with self._conn() as conn:
+            cur = conn.execute("SELECT uuid, file_mtime, file_size FROM scan_results")
+            return {row[0]: (row[1], row[2]) for row in cur.fetchall()}
+
     def is_cached(self, uuid: str, path: str) -> bool:
-        """判断该文件是否已有有效缓存"""
+        """Check if a single file has a valid cache entry (use load_signatures for bulk)."""
         mtime, size = self._file_signature(path)
         with self._conn() as conn:
             cur = conn.execute(
@@ -84,7 +106,7 @@ class ScanCache:
             return abs(row[0] - mtime) < 1.0 and row[1] == size
 
     def get_result(self, uuid: str) -> dict | None:
-        """获取缓存的扫描结果"""
+        """Fetch the cached scan result for a given UUID."""
         with self._conn() as conn:
             cur = conn.execute(
                 "SELECT * FROM scan_results WHERE uuid=?", (uuid,)
@@ -97,34 +119,57 @@ class ScanCache:
             result["reasons"] = result["reasons"].split("|") if result["reasons"] else []
             return result
 
+    def save_phash(self, uuid: str, phash: str):
+        """Update only the phash field without touching other columns."""
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE scan_results SET phash=? WHERE uuid=?",
+                (phash, uuid)
+            )
+
     def save_result(self, uuid: str, path: str, is_video: bool,
                     blur_score: float = None, exposure: str = None,
                     phash: str = None, ai_score: float = None,
+                    ai_reason: str = None,
                     is_low_value: bool = False, reasons: list = None):
-        """保存扫描结果到缓存"""
+        """Persist a scan result to the cache."""
         mtime, size = self._file_signature(path)
         reasons_str = "|".join(reasons) if reasons else ""
         with self._conn() as conn:
             conn.execute("""
                 INSERT OR REPLACE INTO scan_results
                 (uuid, file_path, file_mtime, file_size, is_video,
-                 blur_score, exposure, phash, ai_score,
+                 blur_score, exposure, phash, ai_score, ai_reason,
                  is_low_value, reasons, scanned_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (uuid, path, mtime, size, int(is_video),
-                  blur_score, exposure, phash, ai_score,
+                  blur_score, exposure, phash, ai_score, ai_reason,
                   int(is_low_value), reasons_str, time.time()))
 
     def get_all_phashes(self) -> dict[str, str]:
-        """返回所有缓存的 {uuid: phash}，用于重复检测"""
+        """Return all cached {uuid: phash} for duplicate detection."""
         with self._conn() as conn:
             cur = conn.execute(
                 "SELECT uuid, phash FROM scan_results WHERE phash IS NOT NULL AND is_video=0"
             )
             return {row[0]: row[1] for row in cur.fetchall()}
 
+    def get_low_value_results(self) -> list[dict]:
+        """Return all low-value entries, used for report generation and reclassification."""
+        with self._conn() as conn:
+            cur = conn.execute(
+                "SELECT * FROM scan_results WHERE is_low_value=1 ORDER BY scanned_at DESC"
+            )
+            cols = [d[0] for d in cur.description]
+            results = []
+            for row in cur.fetchall():
+                r = dict(zip(cols, row))
+                r["reasons"] = r["reasons"].split("|") if r["reasons"] else []
+                results.append(r)
+            return results
+
     def stats(self) -> dict:
-        """返回缓存统计信息"""
+        """Return summary statistics from the cache."""
         with self._conn() as conn:
             total = conn.execute("SELECT COUNT(*) FROM scan_results").fetchone()[0]
             low = conn.execute("SELECT COUNT(*) FROM scan_results WHERE is_low_value=1").fetchone()[0]
@@ -132,7 +177,7 @@ class ScanCache:
         return {"total": total, "low_value": low, "videos": videos}
 
     def clear(self):
-        """清空所有缓存"""
+        """Delete all cached entries."""
         with self._conn() as conn:
             conn.execute("DELETE FROM scan_results")
-        logger.info("缓存已清空")
+        logger.info("Cache cleared")

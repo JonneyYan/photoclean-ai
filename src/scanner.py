@@ -1,11 +1,10 @@
 """
-扫描 Photos 图库，返回所有照片和视频的元数据。
-优先使用 osxphotos，失败时回退到直接读取 SQLite 数据库。
+Scan a Photos library and return metadata for all photos and videos.
+Prefers direct SQLite access (no FD leak); falls back to osxphotos.
 """
 
 import os
 import sqlite3
-import subprocess
 import logging
 from pathlib import Path
 from dataclasses import dataclass, field
@@ -22,10 +21,11 @@ class MediaItem:
     is_video: bool
     width: int = 0
     height: int = 0
-    duration: float = 0.0  # 视频时长（秒）
-    has_exif_camera: bool = True  # False 表示可能是截图
-    score: float = 1.0  # 最终评分（0=低价值，1=高价值）
-    reasons: list = field(default_factory=list)  # 被标记的原因
+    duration: float = 0.0          # seconds (videos only)
+    has_exif_camera: bool = True   # False suggests a screenshot
+    is_native_screenshot: bool = False  # Set by Photos metadata bitmask
+    score: float = 1.0
+    reasons: list = field(default_factory=list)
 
 
 def find_photos_library(custom_path: str = "") -> Optional[Path]:
@@ -33,23 +33,36 @@ def find_photos_library(custom_path: str = "") -> Optional[Path]:
         p = Path(custom_path).expanduser()
         if p.exists():
             return p
-        logger.error(f"指定的图库路径不存在: {custom_path}")
+        logger.error(f"Specified library path does not exist: {custom_path}")
         return None
 
-    default = Path.home() / "Pictures" / "照片图库.photoslibrary"
-    if default.exists():
-        return default
+    # Default library name on macOS with Chinese locale is "照片图库.photoslibrary"
+    for name in ("照片图库.photoslibrary", "Photos Library.photoslibrary"):
+        default = Path.home() / "Pictures" / name
+        if default.exists():
+            return default
 
-    # 查找其他可能的位置
     for candidate in Path.home().glob("Pictures/*.photoslibrary"):
         return candidate
 
-    logger.error("未找到 Photos 图库，请在 config.yaml 中指定 photos_library 路径")
+    logger.error("Photos library not found. Set photos_library in config.yaml.")
     return None
 
 
+def _get_duration(p) -> float:
+    """Retrieve video duration across different osxphotos versions."""
+    for attr in ("duration", "video_duration", "length"):
+        val = getattr(p, attr, None)
+        if val is not None:
+            try:
+                return float(val)
+            except (TypeError, ValueError):
+                continue
+    return 0.0
+
+
 def scan_with_osxphotos(library_path: Path) -> Optional[list[MediaItem]]:
-    """尝试使用 osxphotos 扫描"""
+    """Scan using the osxphotos library."""
     try:
         import osxphotos
         db = osxphotos.PhotosDB(dbfile=str(library_path))
@@ -65,34 +78,37 @@ def scan_with_osxphotos(library_path: Path) -> Optional[list[MediaItem]]:
                 is_video=p.ismovie,
                 width=p.width or 0,
                 height=p.height or 0,
-                duration=p.duration or 0.0,
-                has_exif_camera=bool(p.camera_make or p.camera_model),
+                duration=_get_duration(p),
+                has_exif_camera=bool(
+                    getattr(p, "camera_make", None) or getattr(p, "camera_model", None)
+                ),
+                is_native_screenshot=bool(
+                    getattr(p, "screenshot", False) or getattr(p, "screen_recording", False)
+                ),
             )
             items.append(item)
-        logger.info(f"osxphotos 扫描完成，共 {len(items)} 个媒体文件")
+        logger.info(f"osxphotos scan complete: {len(items)} media items")
+        del db
         return items
     except Exception as e:
-        logger.warning(f"osxphotos 扫描失败: {e}，切换到 SQLite 模式")
+        logger.warning(f"osxphotos scan failed: {e}, falling back to SQLite")
         return None
 
 
 def scan_with_sqlite(library_path: Path) -> list[MediaItem]:
-    """直接读取 Photos SQLite 数据库（兼容 macOS 26.x）"""
+    """Read Photos.sqlite directly (compatible with macOS 15+, no FD leaks)."""
     db_path = library_path / "database" / "Photos.sqlite"
     if not db_path.exists():
-        # 旧版路径
         db_path = library_path / "Database" / "Photos.sqlite"
-
     if not db_path.exists():
-        raise FileNotFoundError(f"找不到 Photos 数据库: {db_path}")
+        raise FileNotFoundError(f"Photos database not found: {db_path}")
 
-    # Photos 数据库可能被锁定，复制一份再读取
+    # Copy the database to a temp location since it may be locked
     import shutil, tempfile
     tmp_dir = tempfile.mkdtemp()
     tmp_db = os.path.join(tmp_dir, "Photos.sqlite")
     shutil.copy2(str(db_path), tmp_db)
 
-    # 同时复制 WAL 文件（如果存在）
     for ext in ["-wal", "-shm"]:
         src = str(db_path) + ext
         if os.path.exists(src):
@@ -104,8 +120,29 @@ def scan_with_sqlite(library_path: Path) -> list[MediaItem]:
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
 
-        # 查询所有媒体资产
-        cur.execute("""
+        # Detect available columns (schema differs across macOS versions)
+        cur.execute("PRAGMA table_info(ZADDITIONALASSETATTRIBUTES)")
+        attr_cols = {row[1] for row in cur.fetchall()}
+        camera_col = next(
+            (c for c in ("ZCAMERAMAKE", "ZCAMERAMODEL", "ZMODEL") if c in attr_cols),
+            None
+        )
+
+        cur.execute("PRAGMA table_info(ZASSET)")
+        asset_cols = {row[1] for row in cur.fetchall()}
+
+        if camera_col:
+            camera_select = f", ZADDITIONALASSETATTRIBUTES.{camera_col} AS ZCAMERA"
+            camera_join = "LEFT JOIN ZADDITIONALASSETATTRIBUTES ON ZASSET.Z_PK = ZADDITIONALASSETATTRIBUTES.ZASSET"
+        else:
+            camera_select = ", NULL AS ZCAMERA"
+            camera_join = ""
+
+        # PHAssetMediaSubtypePhotoScreenshot = 1<<3 = 8
+        # PHAssetMediaSubtypeVideoScreenRecording = 1<<7 = 128
+        subtype_col = "ZASSET.ZMEDIASUBTYPES" if "ZMEDIASUBTYPES" in asset_cols else "0"
+
+        cur.execute(f"""
             SELECT
                 ZASSET.ZUUID,
                 ZASSET.ZDIRECTORY,
@@ -114,15 +151,14 @@ def scan_with_sqlite(library_path: Path) -> list[MediaItem]:
                 ZASSET.ZWIDTH,
                 ZASSET.ZHEIGHT,
                 ZASSET.ZDURATION,
-                ZADDITIONALASSETATTRIBUTES.ZCAMERAMAKE
+                {subtype_col} AS ZMEDIASUBTYPES
+                {camera_select}
             FROM ZASSET
-            LEFT JOIN ZADDITIONALASSETATTRIBUTES
-                ON ZASSET.Z_PK = ZADDITIONALASSETATTRIBUTES.ZASSET
+            {camera_join}
             WHERE ZASSET.ZTRASHEDSTATE = 0
               AND ZASSET.ZHIDDEN = 0
         """)
 
-        # 确定原始文件根目录
         originals_root = library_path / "originals"
         if not originals_root.exists():
             originals_root = library_path / "Masters"
@@ -131,18 +167,19 @@ def scan_with_sqlite(library_path: Path) -> list[MediaItem]:
             uuid = row["ZUUID"] or ""
             directory = row["ZDIRECTORY"] or ""
             filename = row["ZFILENAME"] or ""
-            kind = row["ZKIND"] or 0  # 0=照片, 1=视频
+            kind = row["ZKIND"] or 0       # 0=photo, 1=video
             width = row["ZWIDTH"] or 0
             height = row["ZHEIGHT"] or 0
             duration = row["ZDURATION"] or 0.0
-            camera_make = row["ZCAMERAMAKE"]
+            camera = row["ZCAMERA"]
+            media_subtypes = int(row["ZMEDIASUBTYPES"] or 0)
+            is_screenshot_flag = bool(media_subtypes & 8) or bool(media_subtypes & 128)
 
-            # 构建文件路径
             file_path = originals_root / directory / filename
             if not file_path.exists():
                 continue
 
-            item = MediaItem(
+            items.append(MediaItem(
                 uuid=uuid,
                 path=str(file_path),
                 filename=filename,
@@ -150,21 +187,25 @@ def scan_with_sqlite(library_path: Path) -> list[MediaItem]:
                 width=int(width),
                 height=int(height),
                 duration=float(duration),
-                has_exif_camera=bool(camera_make),
-            )
-            items.append(item)
+                has_exif_camera=bool(camera),
+                is_native_screenshot=is_screenshot_flag,
+            ))
 
         conn.close()
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    logger.info(f"SQLite 扫描完成，共 {len(items)} 个媒体文件")
+    logger.info(f"SQLite scan complete: {len(items)} media items")
     return items
 
 
 def scan_library(library_path: Path) -> list[MediaItem]:
-    """扫描图库，自动选择最佳方式"""
+    """Scan the library, preferring SQLite (no FD leaks), falling back to osxphotos."""
+    try:
+        return scan_with_sqlite(library_path)
+    except Exception as e:
+        logger.warning(f"SQLite scan failed: {e}, trying osxphotos")
     items = scan_with_osxphotos(library_path)
     if items is not None:
         return items
-    return scan_with_sqlite(library_path)
+    raise RuntimeError("All scan methods failed. Check library path and permissions.")

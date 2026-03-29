@@ -1,6 +1,6 @@
 """
-通过 AppleScript 在 Photos.app 中创建相册并添加照片/视频。
-使用 UUID 定位媒体项，兼容所有 macOS 版本。
+Create albums and add photos/videos in Photos.app via AppleScript.
+Uses UUID to locate media items, compatible with all macOS versions.
 """
 
 import logging
@@ -21,7 +21,7 @@ def _run_applescript(script: str) -> tuple[bool, str]:
 
 
 def create_album(album_name: str) -> bool:
-    """在 Photos.app 中创建相册（如已存在则忽略）"""
+    """Create an album in Photos.app (no-op if it already exists)."""
     script = f'''
 tell application "Photos"
     if not (exists album "{album_name}") then
@@ -31,25 +31,26 @@ end tell
 '''
     ok, msg = _run_applescript(script)
     if ok:
-        logger.info(f"相册已就绪: {album_name}")
+        logger.info(f"Album ready: {album_name}")
     else:
-        logger.error(f"创建相册失败: {msg}")
+        logger.error(f"Failed to create album: {msg}")
     return ok
 
 
 def add_to_album(uuids: list[str], album_name: str, batch_size: int = 50) -> int:
     """
-    将照片/视频（通过 UUID）加入指定相册。
-    分批处理避免 AppleScript 超时。
-    返回成功添加的数量。
+    Add photos/videos (by UUID) to the specified album.
+    Processed in batches to avoid AppleScript timeouts.
+    Returns the number of items successfully added.
     """
     if not uuids:
         return 0
 
     added = 0
+    failed_uuids = []
+
     for i in range(0, len(uuids), batch_size):
         batch = uuids[i: i + batch_size]
-        # 构建 AppleScript 的媒体项引用列表
         items_script = ", ".join([f'media item id "{u}"' for u in batch])
         script = f'''
 tell application "Photos"
@@ -60,17 +61,28 @@ end tell
         ok, msg = _run_applescript(script)
         if ok:
             added += len(batch)
-            logger.debug(f"已添加 {len(batch)} 项到相册（批次 {i // batch_size + 1}）")
         else:
-            logger.warning(f"批次添加失败: {msg}")
+            # Batch failed (one bad UUID poisons the whole batch) — retry one by one
+            failed_uuids.extend(batch)
 
-    logger.info(f"共添加 {added}/{len(uuids)} 项到相册 [{album_name}]")
+    for uuid in failed_uuids:
+        script = f'''
+tell application "Photos"
+    set targetAlbum to album "{album_name}"
+    add {{media item id "{uuid}"}} to targetAlbum
+end tell
+'''
+        ok, _ = _run_applescript(script)
+        if ok:
+            added += 1
+
+    logger.info(f"Added {added}/{len(uuids)} items to album [{album_name}]")
     return added
 
 
 def open_album(album_name: str):
-    """在 Photos.app 中打开指定相册"""
-    script = f'''
+    """Bring Photos.app to the foreground."""
+    script = '''
 tell application "Photos"
     activate
     delay 0.5
